@@ -1,0 +1,242 @@
+//@version=5
+indicator("JARIX AI Signal v2 (High Accuracy)", overlay=true, max_labels_count=500)
+
+// ═══════════════════════════════════════════════════════════════
+//  INPUTS
+// ═══════════════════════════════════════════════════════════════
+grp1 = "── EMA Settings ──"
+ema9_len  = input.int(9,  "EMA 9 Length",  group=grp1)
+ema21_len = input.int(21, "EMA 21 Length", group=grp1)
+ema50_len = input.int(50, "EMA 50 Length", group=grp1)
+
+grp2 = "── Bollinger Bands ──"
+bb_len  = input.int(20,   "BB Length",     group=grp2)
+bb_mult = input.float(2.0,"BB Multiplier", group=grp2)
+
+grp3 = "── RSI Settings ──"
+rsi_len = input.int(14, "RSI Length",           group=grp3)
+rsi_ob  = input.int(55, "RSI Overbought (PUT)",  group=grp3)
+rsi_os  = input.int(45, "RSI Oversold (CALL)",   group=grp3)
+
+grp4 = "── Accuracy Filters ──"
+require_ema_stack   = input.bool(true,  "Require Full EMA Stack (9<21<50 for PUT)", group=grp4)
+require_bb_position = input.bool(true,  "Require BB Position Confirmation",          group=grp4)
+confirm_candle      = input.bool(true,  "Require Confirmation Candle",               group=grp4)
+min_bb_width        = input.float(0.0003, "Min BB Width (filter choppy market)",     group=grp4)
+cooldown_bars       = input.int(3, "Cooldown Bars Between Signals (min 1)",          group=grp4, minval=1)
+
+grp5 = "── Display ──"
+show_ema = input.bool(true, "Show EMAs",             group=grp5)
+show_bb  = input.bool(true, "Show Bollinger Bands",  group=grp5)
+show_sig = input.bool(true, "Show Signals",          group=grp5)
+
+// ═══════════════════════════════════════════════════════════════
+//  CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════
+ema9  = ta.ema(close, ema9_len)
+ema21 = ta.ema(close, ema21_len)
+ema50 = ta.ema(close, ema50_len)
+
+[bb_mid, bb_upper, bb_lower] = ta.bb(close, bb_len, bb_mult)
+bb_width = bb_upper - bb_lower
+
+rsi = ta.rsi(close, rsi_len)
+
+// ═══════════════════════════════════════════════════════════════
+//  TREND FILTERS  (strict EMA stack)
+// ═══════════════════════════════════════════════════════════════
+bearish_stack = ema9 < ema21 and ema21 < ema50   // full bearish alignment
+bullish_stack = ema9 > ema21 and ema21 > ema50   // full bullish alignment
+
+// Slope of EMA50 — confirms macro trend direction
+ema50_slope_bear = ema50 < ema50[3]              // EMA50 sloping down
+ema50_slope_bull = ema50 > ema50[3]              // EMA50 sloping up
+
+// EMA9 direction — short-term momentum
+ema9_falling = ema9 < ema9[2]
+ema9_rising  = ema9 > ema9[2]
+
+// ═══════════════════════════════════════════════════════════════
+//  BOLLINGER BAND FILTERS
+// ═══════════════════════════════════════════════════════════════
+bb_expanding   = bb_width > min_bb_width          // not in squeeze / choppy zone
+bb_upper_touch = high >= bb_upper * 0.9998        // price touched upper band
+bb_lower_touch = low  <= bb_lower * 1.0002        // price touched lower band
+price_above_mid = close > bb_mid
+price_below_mid = close < bb_mid
+
+// Bearish rejection from upper BB: wick above, close below upper
+bear_bb_reject = high >= bb_upper and close < bb_upper and close < open
+
+// Bullish rejection from lower BB: wick below, close above lower
+bull_bb_reject = low <= bb_lower and close > bb_lower and close > open
+
+// ═══════════════════════════════════════════════════════════════
+//  RSI FILTERS
+// ═══════════════════════════════════════════════════════════════
+rsi_bear_zone    = rsi < rsi_ob          // RSI not in extreme overbought (bearish)
+rsi_bull_zone    = rsi > rsi_os          // RSI not in extreme oversold (bullish)
+rsi_falling      = rsi < rsi[2]          // RSI momentum falling
+rsi_rising       = rsi > rsi[2]          // RSI momentum rising
+rsi_not_extreme_low  = rsi > 20          // avoid extreme oversold for PUT
+rsi_not_extreme_high = rsi < 80          // avoid extreme overbought for CALL
+
+// ═══════════════════════════════════════════════════════════════
+//  CANDLE CONFIRMATION
+// ═══════════════════════════════════════════════════════════════
+// Bearish confirmation: current candle is a red candle with body
+bear_candle = close < open and (open - close) > (bb_width * 0.05)
+// Bullish confirmation: current candle is a green candle with body
+bull_candle = close > open and (close - open) > (bb_width * 0.05)
+
+// ═══════════════════════════════════════════════════════════════
+//  COOLDOWN — prevent signal clusters
+// ═══════════════════════════════════════════════════════════════
+var int last_put_bar  = 0
+var int last_call_bar = 0
+put_cooldown_ok  = (bar_index - last_put_bar)  >= cooldown_bars
+call_cooldown_ok = (bar_index - last_call_bar) >= cooldown_bars
+
+// ═══════════════════════════════════════════════════════════════
+//  PUT SIGNAL  (HIGH ACCURACY)
+//  ALL of these must be true:
+//  1. Full bearish EMA stack (9 < 21 < 50)
+//  2. EMA50 sloping downward (macro trend is bearish)
+//  3. EMA9 falling (short-term momentum is bearish)
+//  4. RSI below overbought level AND falling
+//  5. Price is BELOW BB mid (bearish side of bands)
+//  6. BB is expanding (not choppy/flat)
+//  7. Bearish rejection candle OR candle body is red (confirmation)
+//  8. Cooldown: no PUT signal fired in last N bars
+// ═══════════════════════════════════════════════════════════════
+put_raw = (require_ema_stack    ? bearish_stack       : true) and
+          ema50_slope_bear                                     and
+          ema9_falling                                         and
+          rsi_bear_zone                                        and
+          rsi_falling                                          and
+          rsi_not_extreme_low                                  and
+          (require_bb_position  ? price_below_mid     : true) and
+          bb_expanding                                         and
+          (confirm_candle       ? bear_candle         : true) and
+          put_cooldown_ok
+
+put_signal = put_raw
+if put_signal
+    last_put_bar := bar_index
+
+// ═══════════════════════════════════════════════════════════════
+//  CALL SIGNAL  (HIGH ACCURACY)
+//  Mirror logic of PUT:
+//  1. Full bullish EMA stack (9 > 21 > 50)
+//  2. EMA50 sloping upward
+//  3. EMA9 rising
+//  4. RSI above oversold level AND rising
+//  5. Price is ABOVE BB mid
+//  6. BB is expanding
+//  7. Bullish confirmation candle
+//  8. Cooldown
+// ═══════════════════════════════════════════════════════════════
+call_raw = (require_ema_stack    ? bullish_stack      : true) and
+           ema50_slope_bull                                    and
+           ema9_rising                                         and
+           rsi_bull_zone                                       and
+           rsi_rising                                          and
+           rsi_not_extreme_high                                and
+           (require_bb_position  ? price_above_mid    : true) and
+           bb_expanding                                        and
+           (confirm_candle       ? bull_candle        : true) and
+           call_cooldown_ok
+
+call_signal = call_raw
+if call_signal
+    last_call_bar := bar_index
+
+// ═══════════════════════════════════════════════════════════════
+//  PLOT EMAs
+// ═══════════════════════════════════════════════════════════════
+plot(show_ema ? ema9  : na, "EMA 9",  color=color.new(color.red,    0), linewidth=1)
+plot(show_ema ? ema21 : na, "EMA 21", color=color.new(color.blue,   0), linewidth=1)
+plot(show_ema ? ema50 : na, "EMA 50", color=color.new(color.yellow, 0), linewidth=2)
+
+// ═══════════════════════════════════════════════════════════════
+//  PLOT BOLLINGER BANDS
+// ═══════════════════════════════════════════════════════════════
+bb_up = plot(show_bb ? bb_upper : na, "BB Upper", color=color.new(color.teal, 60), linewidth=1)
+bb_lo = plot(show_bb ? bb_lower : na, "BB Lower", color=color.new(color.teal, 60), linewidth=1)
+plot(show_bb ? bb_mid : na, "BB Mid", color=color.new(color.gray, 70), linewidth=1)
+fill(bb_up, bb_lo, color=color.new(color.teal, 88))
+
+// ═══════════════════════════════════════════════════════════════
+//  SIGNAL SHAPES
+// ═══════════════════════════════════════════════════════════════
+plotshape(show_sig and put_signal,  title="PUT",
+          style=shape.labeldown, location=location.abovebar,
+          color=color.new(color.red, 0), textcolor=color.white,
+          text="▼ PUT", size=size.normal)
+
+plotshape(show_sig and call_signal, title="CALL",
+          style=shape.labelup, location=location.belowbar,
+          color=color.new(color.green, 0), textcolor=color.white,
+          text="▲ CALL", size=size.normal)
+
+// Highlight signal bar background
+bgcolor(put_signal  ? color.new(color.red,   88) : na, title="PUT Bar BG")
+bgcolor(call_signal ? color.new(color.green, 88) : na, title="CALL Bar BG")
+
+// ═══════════════════════════════════════════════════════════════
+//  RSI HIDDEN PLOT  (for alert {{plot_X}} reference)
+// ═══════════════════════════════════════════════════════════════
+plot(rsi, "RSI", display=display.none)   // plot index = 3 (after 3 EMA plots)
+
+// ═══════════════════════════════════════════════════════════════
+//  ALERT CONDITIONS
+// ═══════════════════════════════════════════════════════════════
+alertcondition(put_signal,
+               title   = "JARIX PUT Signal v2",
+               message = "PUT SIGNAL | {{ticker}} | TF: {{interval}} | Price: {{close}} | Enter PUT on next candle open")
+
+alertcondition(call_signal,
+               title   = "JARIX CALL Signal v2",
+               message = "CALL SIGNAL | {{ticker}} | TF: {{interval}} | Price: {{close}} | Enter CALL on next candle open")
+
+alertcondition(put_signal or call_signal,
+               title   = "JARIX ANY Signal v2",
+               message = "SIGNAL FIRED | {{ticker}} | TF: {{interval}} | Price: {{close}}")
+
+// ═══════════════════════════════════════════════════════════════
+//  INFO TABLE  (top-right)
+// ═══════════════════════════════════════════════════════════════
+var table t = table.new(position.top_right, 2, 8,
+     bgcolor=color.new(color.black, 15),
+     border_color=color.new(color.gray, 40), border_width=1,
+     frame_color=color.new(color.gray, 20), frame_width=1)
+
+if barstate.islast
+    // Header
+    table.cell(t, 0, 0, "INDICATOR", text_color=color.new(color.gray, 30), text_size=size.small, bgcolor=color.new(color.navy,40))
+    table.cell(t, 1, 0, "VALUE",     text_color=color.new(color.gray, 30), text_size=size.small, bgcolor=color.new(color.navy,40))
+    // EMA values
+    table.cell(t, 0, 1, "EMA 9",  text_color=color.red,    text_size=size.small)
+    table.cell(t, 1, 1, str.tostring(math.round(ema9,  5)), text_color=color.white, text_size=size.small)
+    table.cell(t, 0, 2, "EMA 21", text_color=color.blue,   text_size=size.small)
+    table.cell(t, 1, 2, str.tostring(math.round(ema21, 5)), text_color=color.white, text_size=size.small)
+    table.cell(t, 0, 3, "EMA 50", text_color=color.yellow, text_size=size.small)
+    table.cell(t, 1, 3, str.tostring(math.round(ema50, 5)), text_color=color.white, text_size=size.small)
+    // RSI
+    rsi_col = rsi > 60 ? color.red : rsi < 40 ? color.green : color.orange
+    table.cell(t, 0, 4, "RSI",    text_color=color.orange, text_size=size.small)
+    table.cell(t, 1, 4, str.tostring(math.round(rsi, 2)),  text_color=rsi_col,    text_size=size.small)
+    // BB Width (squeeze detector)
+    squeeze_color = bb_expanding ? color.new(color.green, 30) : color.new(color.red, 30)
+    table.cell(t, 0, 5, "BB Width",   text_color=color.gray,  text_size=size.small)
+    table.cell(t, 1, 5, str.tostring(math.round(bb_width, 5)), text_color=squeeze_color, text_size=size.small)
+    // Trend
+    trend_txt = bearish_stack ? "BEARISH" : bullish_stack ? "BULLISH" : "MIXED"
+    trend_col = bearish_stack ? color.red  : bullish_stack ? color.green : color.gray
+    table.cell(t, 0, 6, "TREND",  text_color=color.gray,  text_size=size.small)
+    table.cell(t, 1, 6, trend_txt, text_color=trend_col,  text_size=size.small)
+    // Signal
+    sig_txt = put_signal ? "▼ PUT" : call_signal ? "▲ CALL" : "—"
+    sig_col = put_signal ? color.red : call_signal ? color.green : color.gray
+    table.cell(t, 0, 7, "SIGNAL", text_color=color.gray, text_size=size.small)
+    table.cell(t, 1, 7, sig_txt,  text_color=sig_col,    text_size=size.small)
